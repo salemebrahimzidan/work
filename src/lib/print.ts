@@ -16,8 +16,8 @@ export interface PrintOptions<T> {
   details?: string[]
   columns: PrintColumn<T>[]
   rows: T[]
-  /** Optional closing line under the table, e.g. a total. */
-  footer?: string
+  /** Closing lines under the tables, e.g. totals. */
+  footer?: string | string[]
 }
 
 const BRAND = 'الايمان روح الذهبية'
@@ -80,10 +80,22 @@ const STYLES = `
   th.num { text-align: left; }
   .idx { color: #98a2b3; width: 1%; }
   .empty { padding: 24px; text-align: center; color: #687385; }
-  .foot { margin-top: 10px; font-weight: 700; }
+  .section { margin: 18px 0 4px; font-size: 14px; color: #0f3d34; }
+  .note { margin: 0 0 8px; color: #687385; font-size: 11px; }
+  .foot { margin-top: 14px; font-weight: 700; }
+  .foot p { margin: 0 0 4px; }
 `
 
-export function printReport<T>({ title, details = [], columns, rows, footer }: PrintOptions<T>): void {
+export interface PrintTable {
+  title?: string
+  note?: string
+  columns: { label: string; numeric?: boolean }[]
+  rows: (string | number | null | undefined)[][]
+  /** Summary tables should not increase the printed record count. */
+  countsAsRecords?: boolean
+}
+
+function dataTable(columns: PrintTable['columns'], rows: PrintTable['rows']): string {
   const head = columns
     .map((col) => `<th${col.numeric ? ' class="num"' : ''}>${escapeHtml(col.label)}</th>`)
     .join('')
@@ -92,8 +104,8 @@ export function printReport<T>({ title, details = [], columns, rows, footer }: P
         .map(
           (row, index) =>
             `<tr><td class="idx num">${index + 1}</td>${columns
-              .map((col) => {
-                const value = col.value(row)
+              .map((col, colIndex) => {
+                const value = row[colIndex]
                 const text = value == null || value === '' ? '—' : value
                 return `<td${col.numeric ? ' class="num"' : ''}>${escapeHtml(text)}</td>`
               })
@@ -101,7 +113,49 @@ export function printReport<T>({ title, details = [], columns, rows, footer }: P
         )
         .join('')
     : `<tr><td class="empty" colspan="${columns.length + 1}">لا توجد بيانات</td></tr>`
+  return `<table class="data"><thead><tr><th class="idx">#</th>${head}</tr></thead><tbody>${body}</tbody></table>`
+}
 
+/** One table, used by the customers and transactions lists. */
+export function printReport<T>({ title, details = [], columns, rows, footer }: PrintOptions<T>): void {
+  printTables({
+    title,
+    details,
+    footer,
+    tables: [
+      {
+        columns: columns.map((col) => ({ label: col.label, numeric: col.numeric })),
+        rows: rows.map((row) => columns.map((col) => col.value(row))),
+      },
+    ],
+  })
+}
+
+/** Several titled tables in one printout, used by the reports page. */
+export function printTables({
+  title,
+  details = [],
+  tables,
+  footer,
+}: {
+  title: string
+  details?: string[]
+  tables: PrintTable[]
+  footer?: string | string[]
+}): void {
+  const recordCount = tables.reduce(
+    (sum, table) => sum + (table.countsAsRecords === false ? 0 : table.rows.length),
+    0,
+  )
+  const footerLines = (Array.isArray(footer) ? footer : footer ? [footer] : []).filter(Boolean)
+  const blocks = tables
+    .map(
+      (table) =>
+        `${table.title ? `<h2 class="section">${escapeHtml(table.title)}</h2>` : ''}${
+          table.note ? `<p class="note">${escapeHtml(table.note)}</p>` : ''
+        }${dataTable(table.columns, table.rows)}`,
+    )
+    .join('')
   const logo = new URL('/logo.svg', window.location.origin).href
   const html = `<!doctype html>
 <html lang="ar" dir="rtl">
@@ -116,15 +170,12 @@ export function printReport<T>({ title, details = [], columns, rows, footer }: P
       <img src="${logo}" alt="">
       <div class="brand-name">${BRAND}<span>نظام إدارة العملاء</span></div>
     </div>
-    <div class="meta">تاريخ الطباعة: ${escapeHtml(printedAt())}<br>عدد السجلات: ${rows.length}</div>
+    <div class="meta">تاريخ الطباعة: ${escapeHtml(printedAt())}<br>عدد السجلات: ${recordCount}</div>
   </div>
   <h1>${escapeHtml(title)}</h1>
   ${details.length ? `<p class="details">${details.map((d) => `<span>${escapeHtml(d)}</span>`).join('')}</p>` : ''}
-  <table class="data">
-    <thead><tr><th class="idx">#</th>${head}</tr></thead>
-    <tbody>${body}</tbody>
-  </table>
-  ${footer ? `<p class="foot">${escapeHtml(footer)}</p>` : ''}
+  ${blocks}
+  ${footerLines.length ? `<div class="foot">${footerLines.map((line) => `<p>${escapeHtml(line)}</p>`).join('')}</div>` : ''}
 </td></tr></tbody>
 </table>
 </body>
