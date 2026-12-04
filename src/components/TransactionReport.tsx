@@ -5,8 +5,9 @@ import { SkeletonRows } from './LoadingSkeleton'
 import SelectField from './SelectField'
 import { attachQuotedOfficeShare, loadOfficeProfitMap } from '../lib/finance'
 import { amountLabel, officeTotalLabel } from './TransactionsTable'
+import PrintButton from './PrintButton'
+import { printReport, type PrintColumn } from '../lib/print'
 import { supabase } from '../lib/supabase'
-import { downloadCsv, type CsvValue } from '../lib/csv'
 import { count, errorMessage, formatDate, money, transactionStatus } from '../lib/format'
 import { useOnTransactionsChanged } from '../lib/dataEvents'
 
@@ -14,6 +15,7 @@ const PAGE_SIZE = 25
 const REPORT_COLUMNS =
   'id, customer_id, customer_name, customer_mobile, service_name, transaction_value, status, created_at'
 const STATUS_KEYS = ['pending', 'in_progress', 'completed', 'cancelled'] as const
+const PRINT_DETAIL_STATUSES = ['pending', 'in_progress', 'completed'] as const
 
 type StatusKey = (typeof STATUS_KEYS)[number]
 
@@ -37,17 +39,6 @@ interface Filters {
   service: string
 }
 
-function riyadhDay(value: string): string {
-  const parsed = new Date(value)
-  if (Number.isNaN(parsed.getTime())) return ''
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Asia/Riyadh',
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-  }).format(parsed)
-}
-
 function riyadhStart(day: string): string {
   return `${day}T00:00:00+03:00`
 }
@@ -55,6 +46,33 @@ function riyadhStart(day: string): string {
 function riyadhEnd(day: string): string {
   return `${day}T23:59:59.999+03:00`
 }
+
+function amountSum(list: ReportRow[], field: 'transaction_value' | 'original_profit'): number {
+  return list.reduce((sum, row) => {
+    const raw = row[field]
+    const value = Number(raw)
+    return sum + (raw == null || raw === '' || !Number.isFinite(value) ? 0 : value)
+  }, 0)
+}
+
+const PRINT_COLUMNS: PrintColumn<ReportRow>[] = [
+  { label: 'التاريخ', numeric: true, value: (row) => formatDate(row.created_at) },
+  { label: 'العميل', value: (row) => row.customer_name },
+  { label: 'الجوال', numeric: true, value: (row) => row.customer_mobile },
+  { label: 'الخدمة', value: (row) => row.service_name },
+  {
+    label: 'قيمة المعاملة',
+    numeric: true,
+    value: (row) => (row.transaction_value == null ? '—' : amountLabel(row.transaction_value)),
+  },
+  {
+    label: 'نسبة المكتب',
+    numeric: true,
+    value: (row) => (row.original_profit == null ? '—' : amountLabel(row.original_profit)),
+  },
+  { label: 'الإجمالي', numeric: true, value: (row) => officeTotalLabel(row) },
+  { label: 'الحالة', value: (row) => transactionStatus(row.status).label },
+]
 
 function applyFilters(query: any, filters: Filters, includeStatus = true) {
   let next = query
@@ -89,7 +107,6 @@ export default function TransactionReport({ canViewFinance }: { canViewFinance: 
   const [profitNote, setProfitNote] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [exportError, setExportError] = useState('')
   const requestId = useRef(0)
 
   useEffect(() => {
@@ -250,28 +267,63 @@ export default function TransactionReport({ canViewFinance }: { canViewFinance: 
     setPage(1)
   }
 
-  function exportPage() {
-    setExportError('')
-    try {
-      const day = riyadhDay(new Date().toISOString()) || 'report'
-      const header = ['التاريخ', 'العميل', 'الجوال', 'الخدمة', 'قيمة المعاملة', 'نسبة المكتب', 'الإجمالي', 'الحالة']
-      const body = rows.map((row) => {
-        const values: CsvValue[] = [
-          formatDate(row.created_at),
-          row.customer_name,
-          row.customer_mobile,
-          row.service_name,
-          row.transaction_value ?? '',
-          row.original_profit ?? '',
-          officeTotalLabel(row) === '—' ? '' : officeTotalLabel(row),
-          transactionStatus(row.status).label,
-        ]
-        return values
-      })
-      downloadCsv(`reports-transactions-${day}.csv`, [header, ...body])
-    } catch {
-      setExportError('تعذر إنشاء ملف التصدير')
+  async function printFiltered() {
+    const filters: Filters = {
+      from: fromDate,
+      to: toDate,
+      status,
+      customer: debouncedCustomer,
+      service: debouncedService,
     }
+    const pageSize = 1000
+    const list: ReportRow[] = []
+    for (let start = 0; ; start += pageSize) {
+      const res = await applyFilters(supabase.from('transaction_details').select(REPORT_COLUMNS), filters)
+        .order('created_at', { ascending: false })
+        .range(start, start + pageSize - 1)
+      if (res.error) {
+        setError(errorMessage(res.error))
+        return
+      }
+      const batch = (res.data ?? []) as ReportRow[]
+      list.push(...batch)
+      if (batch.length < pageSize) break
+    }
+
+    let printed = list
+    try {
+      if (canViewFinance) {
+        const profits = await loadOfficeProfitMap()
+        printed = list.map((row) => ({ ...row, original_profit: profits[row.id] }))
+      } else {
+        printed = await attachQuotedOfficeShare(list)
+      }
+    } catch (profitError) {
+      setError(errorMessage(profitError))
+    }
+
+    const details: string[] = [
+      fromDate || toDate ? `الفترة: ${fromDate || '...'} إلى ${toDate || '...'}` : 'كل الفترات',
+    ]
+    if (status) details.push(`الحالة: ${transactionStatus(status).label}`)
+    if (debouncedCustomer.trim()) details.push(`العميل: ${debouncedCustomer.trim()}`)
+    if (debouncedService.trim()) details.push(`الخدمة: ${debouncedService.trim()}`)
+
+    const totalValue = printed.reduce((sum, row) => sum + (Number(row.transaction_value) || 0), 0)
+    const footer = PRINT_DETAIL_STATUSES.filter((key) => !status || status === key).map((key) => {
+      const group = printed.filter((row) => row.status === key)
+      return `${transactionStatus(key).label}: ${count(group.length)} معاملة — ${money(amountSum(group, 'transaction_value'))}`
+    })
+    footer.push(`الإجمالي: ${money(totalValue)}`)
+    if (canViewFinance && profit != null) footer.push(`ربح المكتب: ${money(profit)}`)
+
+    printReport({
+      title: 'تقرير المعاملات',
+      details,
+      footer,
+      columns: PRINT_COLUMNS,
+      rows: printed,
+    })
   }
 
   return (
@@ -280,12 +332,13 @@ export default function TransactionReport({ canViewFinance }: { canViewFinance: 
         <p className="report-note" style={{ margin: 0 }}>
           الأعداد تخص كل النتائج بعد التصفية. قيمة المعاملة في الصفحة الحالية ليست ربح المكتب.
         </p>
-        <button type="button" className="btn" onClick={exportPage} disabled={loading || Boolean(error) || rows.length === 0}>
-          تصدير الصفحة الحالية CSV
-        </button>
+        <PrintButton
+          label="طباعة PDF"
+          disabled={loading || Boolean(error) || filteredTotal === 0}
+          onPrint={printFiltered}
+        />
       </div>
 
-      {exportError && <div className="alert alert-error">{exportError}</div>}
       {error && <div className="alert alert-error">{error}</div>}
 
       <section className="card" aria-label="تصفية تقرير المعاملات">

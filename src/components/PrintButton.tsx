@@ -5,9 +5,11 @@ import { Printer } from 'lucide-react'
 export default function PrintButton({
   onPrint,
   disabled,
+  label = 'طباعة',
 }: {
   onPrint: () => void | Promise<void>
   disabled?: boolean
+  label?: string
 }) {
   const [busy, setBusy] = useState(false)
 
@@ -26,10 +28,10 @@ export default function PrintButton({
       className="btn btn-ghost print-btn"
       onClick={() => void handleClick()}
       disabled={disabled || busy}
-      title="طباعة"
+      title={label}
     >
       <Printer size={16} aria-hidden="true" />
-      {busy ? 'جاري التجهيز...' : 'طباعة'}
+      {busy ? 'جاري التجهيز...' : label}
     </button>
   )
 }
